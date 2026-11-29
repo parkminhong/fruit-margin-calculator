@@ -357,6 +357,30 @@ function unitFor(blocks, m, fallbackFee = 0) {
     salePrice: avg((v) => calcRow(v, { priceUnit: 100 }).salePrice), dated, blocks: parts.length };
 }
 
+// 계산기 규격에 넣은 체험단·광고비·CS(가격 구간마다의 합계)를 그 달 몫으로 나눈다.
+// 구간 기간에 판매분석 자료상 판매량이 있으면 그중 이 달 판매 비율로, 없으면 구간 일수 비율로 나눈다.
+function calcCostsFor(an, blocks, m) {
+  const from = `${m}-01`, to = monthEnd(m);
+  const out = { trialCount: 0, trialSpend: 0, ad: 0, cs: 0, any: false };
+  for (const b of blocks) {
+    const ids = idsOf(b), hist = b.priceHistory || [], segs = segmentsOf(b);
+    segs.forEach((sg, i) => {
+      const s2 = i < segs.length - 1 ? hist[i]?.sales || {} : b;
+      const tc = num(s2.trialCount), ad = num(s2.adCost), cs = num(s2.cs);
+      if (!tc && !ad && !cs) return;
+      const a = !sg.from || sg.from < from ? from : sg.from, z = !sg.to || sg.to > to ? to : sg.to;
+      if (a > z) return;
+      const total = ids.length ? salesFromInsights(an, ids, sg.from, sg.to).qty : 0;
+      const share = total > 0 ? salesFromInsights(an, ids, a, z).qty / total
+        : sg.from && sg.to ? daysBetween(a, z) / daysBetween(sg.from, sg.to) : 0;
+      if (!share) return;
+      const tp = s2.trialPrice === '' || s2.trialPrice == null ? num(b.trialPrice) : num(s2.trialPrice);
+      out.trialCount += tc * share; out.trialSpend += tc * share * tp; out.ad += ad * share; out.cs += cs * share; out.any = true;
+    });
+  }
+  return out;
+}
+
 // 쿠폰 화면의 '사용 금액'은 쿠폰 기간 누적이라, 지난달까지 입력한 누적을 빼서 그 달 사용분을 구한다
 function couponUsage(c, m) {
   const v = c.cum?.[m];
@@ -390,16 +414,23 @@ function analyzeMonth(an, calc, months, m) {
     for (const o of p.options) o.couponShare = qty ? (coupon || 0) * (o.qty / qty) : 0;
     // 수수료는 옵션마다 연결된 계산기 상품의 카테고리 수수료로 (연결 안 된 옵션은 기본 수수료)
     const commission = p.options.reduce((a, o) => a + (o.revenue - o.couponShare) * (o.unit ? o.unit.fee : fee), 0);
-    const trialCount = num(inp.trialCount), trialPrice = num(inp.trialPrice);
+    // 이 달에 직접 넣은 값이 없으면 연결된 계산기 규격의 체험단·광고비·CS를 이 달 몫만큼 가져온다
+    const blocks = [...new Set(p.options.flatMap((o) => byId.get(o.optionId) || []))];
+    const cc = calcCostsFor(an, blocks, m);
+    const blank = (v) => v === '' || v == null;
+    const src = { trial: !blank(inp.trialCount) ? 'input' : cc.trialCount ? 'calc' : '', ad: !blank(inp.ad) ? 'input' : cc.ad ? 'calc' : '', cs: !blank(inp.cs) ? 'input' : cc.cs ? 'calc' : '' };
+    const trialCount = src.trial === 'calc' ? cc.trialCount : num(inp.trialCount);
+    const trialSpend = src.trial === 'calc' ? cc.trialSpend : trialCount * num(inp.trialPrice);
+    const trialPrice = trialCount ? trialSpend / trialCount : num(inp.trialPrice);
     const avgPay = qty ? pay / qty : 0;
-    const trialCost = trialCount * (avgPay + trialPrice); // 가구매 결제액 환급 + 체험단 지급액 (수수료는 위 수수료에 포함)
+    const trialCost = trialCount * avgPay + trialSpend; // 가구매 결제액 환급 + 체험단 지급액 (수수료는 위 수수료에 포함)
     const realShare = qty > 0 ? Math.max(0, 1 - trialCount / qty) : 0;
     const missingCost = linkedSold.filter((o) => !o.unit).length;
     const goods = missingCost ? null : p.options.reduce((a, o) => a + (o.unit ? o.qty * realShare * o.unit.cost : 0), 0);
-    const ad = num(inp.ad), cs = num(inp.cs);
+    const ad = src.ad === 'calc' ? cc.ad : num(inp.ad), cs = src.cs === 'calc' ? cc.cs : num(inp.cs);
     const net = goods == null ? null : pay - commission - trialCost - goods - ad - cs;
     list.push({ ...p, qty, revenue, grossQty: sum('grossQty'), cancelQty: sum('cancelQty'), cancelAmt: sum('cancelAmt'), visitors: sum('visitors'),
-      coupon, couponSource, expectedCoupon, couponCount: coupons.length, pay, commission, trialCount, trialPrice, trialCost, goods, missingCost, ad, cs, net });
+      coupon, couponSource, expectedCoupon, couponCount: coupons.length, pay, commission, trialCount, trialPrice, trialCost, goods, missingCost, ad, cs, net, src, calcCosts: cc });
   }
   list.sort((a, b) => b.revenue - a.revenue);
   const days = M?.days || [];
@@ -629,7 +660,7 @@ function buildWorkbook(data) {
 }
 
 // ───────────── 입력 필드 ─────────────
-function NumField({ id, label, value, onChange, kind = 'won', hint, error }) {
+function NumField({ id, label, value, onChange, kind = 'won', hint, error, placeholder }) {
   const [draft, setDraft] = useState(null);
   const shown = draft != null ? draft
     : value === '' || value == null ? ''
@@ -648,7 +679,7 @@ function NumField({ id, label, value, onChange, kind = 'won', hint, error }) {
       <span class="text-xs font-medium text-muted">${label}</span>
       <span class=${'flex items-center rounded-md border bg-surface px-2.5 focus-within:border-accent ' + (error ? 'border-neg' : 'border-line')}>
         <input id=${id} type="text" inputmode=${kind === 'int' ? 'numeric' : 'decimal'} autocomplete="off"
-          class="w-full min-w-0 bg-transparent py-2 text-right text-sm outline-none" value=${shown}
+          class="w-full min-w-0 bg-transparent py-2 text-right text-sm outline-none placeholder:text-muted/70" value=${shown} placeholder=${placeholder}
           onFocus=${() => setDraft(shown)}
           onChange=${(e) => { setDraft(e.target.value); commit(e.target.value); }}
           onBlur=${() => setDraft(null)} />
@@ -1165,6 +1196,8 @@ function ProductCostDialog({ open, onClose, month, product, an, setAn, onDeleteC
   const [name, setName] = useState('');
   if (!product) return html`<${Modal} open=${false} onClose=${onClose} labelledBy="pc-title" />`;
   const pid = product.productId;
+  const cc = product.calcCosts || {};
+  const fmtCnt = (x) => (Math.round(x * 10) / 10).toLocaleString('ko-KR');
   const inp = an.inputs?.[month]?.[pid] || {};
   const setInp = (patch) => setAn((a) => ({ ...a, inputs: { ...a.inputs, [month]: { ...(a.inputs?.[month] || {}), [pid]: { ...(a.inputs?.[month]?.[pid] || {}), ...patch } } } }));
   const coupons = (an.coupons || []).filter((c) => c.productId === pid);
@@ -1217,11 +1250,12 @@ function ProductCostDialog({ open, onClose, month, product, an, setAn, onDeleteC
           <fieldset class="flex flex-col gap-3 min-w-0">
             <legend class="mb-1 text-sm font-semibold">${monthLabel(month)} 비용</legend>
             <div class="grid grid-cols-2 gap-3">
-              <${NumField} id="pc-ad" label="광고비(쿠팡애즈)" kind="won" hint="VAT 포함" value=${inp.ad ?? ''} onChange=${(v) => setInp({ ad: v })} />
-              <${NumField} id="pc-cs" label="CS 차감액" kind="won" value=${inp.cs ?? ''} onChange=${(v) => setInp({ cs: v })} />
-              <${NumField} id="pc-tc" label="체험단개수" kind="int" hint="판매량에 포함된 가구매" value=${inp.trialCount ?? ''} onChange=${(v) => setInp({ trialCount: v })} />
-              <${NumField} id="pc-tp" label="체험단 단가" kind="won" hint="1건당 실제 지출" value=${inp.trialPrice ?? ''} onChange=${(v) => setInp({ trialPrice: v })} />
+              <${NumField} id="pc-ad" label="광고비(쿠팡애즈)" kind="won" hint="VAT 포함" value=${inp.ad ?? ''} onChange=${(v) => setInp({ ad: v })} placeholder=${cc.ad ? '계산기 ' + Math.round(cc.ad).toLocaleString('ko-KR') : ''} />
+              <${NumField} id="pc-cs" label="CS 차감액" kind="won" value=${inp.cs ?? ''} onChange=${(v) => setInp({ cs: v })} placeholder=${cc.cs ? '계산기 ' + Math.round(cc.cs).toLocaleString('ko-KR') : ''} />
+              <${NumField} id="pc-tc" label="체험단개수" kind="int" hint="판매량에 포함된 가구매" value=${inp.trialCount ?? ''} onChange=${(v) => setInp({ trialCount: v })} placeholder=${cc.trialCount ? '계산기 ' + fmtCnt(cc.trialCount) : ''} />
+              <${NumField} id="pc-tp" label="체험단 단가" kind="won" hint="1건당 실제 지출" value=${inp.trialPrice ?? ''} onChange=${(v) => setInp({ trialPrice: v })} placeholder=${cc.trialCount ? '계산기 ' + Math.round(cc.trialSpend / cc.trialCount).toLocaleString('ko-KR') : ''} />
             </div>
+            ${cc.any ? html`<p class="rounded-lg bg-soft p-3 text-xs text-muted text-pretty">빈 칸은 연결된 계산기 규격에 넣은 값을 씁니다 (회색 글자). 계산기 값은 가격 구간 전체 합계라서, 판매분석 자료의 이 달 판매 비율만큼만 가져옵니다. 이 달 값을 직접 넣으면 그 값이 우선합니다.</p>` : null}
             <p class="text-xs text-muted text-pretty">체험단은 빈박스 발송이라 매입원가를 빼지 않고, 가구매 결제액 환급과 체험단 단가를 비용으로 잡습니다.</p>
           </fieldset>
         </div>
@@ -1660,14 +1694,14 @@ function AnalysisPanel({ an, setAn, calc, onLink, setConfirm, setNotice }) {
                                 <span class="truncate font-medium">${p.name}</span>
                               </button>
                             </td>
-                            <td>${cnt(p.qty)}${p.trialCount ? html`<div class="text-xs text-muted">체험단 ${p.trialCount}</div>` : null}</td>
+                            <td>${cnt(p.qty)}${p.trialCount ? html`<div class="text-xs text-muted">체험단 ${Math.round(p.trialCount * 10) / 10}</div>` : null}</td>
                             <td>${p.grossQty ? pct(p.cancelQty / p.grossQty) : '–'}</td>
                             <td>${wonShort(p.revenue)}</td>
                             <td>${p.coupon == null ? '–' : wonShort(p.coupon)}
                               <div class=${'text-xs ' + (p.couponSource === 'entered' ? 'text-muted' : 'text-warn')}>${p.couponSource === 'entered' ? (p.expectedCoupon ? `예상 ${wonShort(p.expectedCoupon)}` : '입력') : p.couponSource === 'expected' ? '예상치' : '연결 필요'}</div></td>
                             <td>${wonShort(p.commission)}</td>
                             <td>${p.goods == null ? html`<span class="text-warn">연결 필요</span>` : wonShort(p.goods)}</td>
-                            <td>${wonShort(p.ad + p.trialCost + p.cs)}${p.ad || p.trialCost || p.cs ? html`<div class="text-xs text-muted">${[p.ad ? '광고 ' + wonShort(p.ad) : '', p.trialCost ? `체험단 ${p.trialCount}건 ${wonShort(p.trialCost)}` : '', p.cs ? 'CS ' + wonShort(p.cs) : ''].filter(Boolean).join(' · ')}</div>` : null}</td>
+                            <td>${wonShort(p.ad + p.trialCost + p.cs)}${p.ad || p.trialCost || p.cs ? html`<div class="text-xs text-muted">${[p.ad ? '광고 ' + wonShort(p.ad) : '', p.trialCost ? `체험단 ${Math.round(p.trialCount * 10) / 10}건 ${wonShort(p.trialCost)}` : '', p.cs ? 'CS ' + wonShort(p.cs) : ''].filter(Boolean).join(' · ')}</div>` : null}${Object.values(p.src || {}).includes('calc') ? html`<div class="text-xs text-accent">계산기 값</div>` : null}</td>
                             <td class=${'font-semibold ' + tone(p.net)}>${p.net == null ? '–' : wonShort(p.net)}</td>
                             <td><button type="button" class="whitespace-nowrap rounded-md border border-line px-2 py-1 text-xs hover:bg-soft" onClick=${() => setCostFor(p.productId)}>쿠폰·비용</button></td>
                           </tr>
