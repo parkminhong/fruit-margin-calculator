@@ -218,8 +218,8 @@ function buildMonths(an) {
 
 // 옵션명/규격에서 무게(kg) 추출: "1박스, 3kg 당도선별" → 3, "500g" → 0.5, "5" → 5
 function specKg(s) {
-  const all = [...String(s).matchAll(/(\d+(?:\.\d+)?)\s*(kg|g)\b/gi)];
-  if (all.length) { const [, n, u] = all[all.length - 1]; return u.toLowerCase() === 'g' ? +n / 1000 : +n; }
+  const all = [...String(s).matchAll(/(\d+(?:\.\d+)?)\s*(kg|㎏|키로|킬로그램|킬로|g|그램)(?![a-z])/gi)];
+  if (all.length) { const [, n, u] = all[all.length - 1]; return /^(g|그램)$/i.test(u) ? +n / 1000 : +n; }
   const m = String(s).trim().match(/^(\d+(?:\.\d+)?)$/);
   return m ? +m[1] : null;
 }
@@ -256,10 +256,23 @@ function titleFor(productName, calc) {
   return best && best.score >= 0.5 ? { name: best.name, exact: false } : null;
 }
 
-// 그 제목의 계산기 상품 안에서 무게(kg)가 같은 규격에 옵션을 연결
+// 무게가 없는 규격은 '1박스' 같은 포장 단위를 빼고 첫 '숫자+단위'로 비교한다 (예: '15미(30쪽) 야채세트' → '15미')
+function specToken(s, isCoupangOption) {
+  let t = String(s);
+  if (isCoupangOption) { const parts = t.split(','); t = parts.length > 1 ? parts.slice(1).join(' ') : t; }
+  t = t.replace(/(^|\s)1\s*(박스|box|팩|봉|세트)(?=\s|$)/gi, ' ');
+  const m = t.match(/(\d+(?:\.\d+)?)\s*([가-힣a-zA-Z]+)/);
+  return m ? (m[1] + m[2]).toLowerCase() : t.replace(/[\s()[\]]/g, '').toLowerCase();
+}
+function specMatch(optionName, calcLabel) {
+  const a = specKg(optionName), b = specKg(calcLabel);
+  if (a != null && b != null) return a === b;
+  const ta = specToken(optionName, true), tb = specToken(calcLabel, false);
+  return !!tb && ta === tb;
+}
+// 그 제목의 계산기 상품 안에서 규격이 같은 묶음에 옵션을 연결 (무게, 없으면 숫자+단위)
 function linkKeyIn(title, optionName, groups) {
-  const kg = specKg(optionName);
-  const gr = kg == null ? null : groups.find((g) => g.name === title && g.kg === kg);
+  const gr = groups.find((g) => g.name === title && specMatch(optionName, g.option));
   return gr ? gr.key : '';
 }
 
@@ -393,11 +406,17 @@ function analyzeMonth(an, calc, months, m) {
   const dsum = (k) => days.reduce((a, d) => a + d[k], 0);
   const tot = (k) => list.reduce((a, p) => a + (p[k] || 0), 0);
   const nets = list.filter((p) => p.qty || p.ad || p.cs);
+  const productAd = tot('ad');
+  const monthAd = an.monthAd?.[m];
+  const hasMonthAd = monthAd !== '' && monthAd != null;
+  const extraAd = hasMonthAd ? Math.max(0, num(monthAd) - productAd) : 0;
   return {
     month: m, products: list, days, estimated: !!M?.estimated, hasItems: list.length > 0,
     totals: { qty: tot('qty'), revenue: tot('revenue'), grossQty: tot('grossQty'), cancelQty: tot('cancelQty'), coupon: tot('coupon'),
-      pay: tot('pay'), commission: tot('commission'), goods: tot('goods'), trialCost: tot('trialCost'), ad: tot('ad'), cs: tot('cs'),
-      net: nets.reduce((a, p) => a + (p.net || 0), 0), netMissing: nets.filter((p) => p.net == null).length,
+      pay: tot('pay'), commission: tot('commission'), goods: tot('goods'), trialCost: tot('trialCost'), ad: productAd + extraAd, cs: tot('cs'),
+      productAd, monthAd: hasMonthAd ? num(monthAd) : null, extraAd, adOver: hasMonthAd && productAd > num(monthAd),
+      trialCount: tot('trialCount'),
+      net: nets.reduce((a, p) => a + (p.net || 0), 0) - extraAd, netMissing: nets.filter((p) => p.net == null).length,
       visitors: dsum('visitors'), orders: dsum('orders'), dailyQty: dsum('qty'), dailyRevenue: dsum('revenue') },
   };
 }
@@ -1209,7 +1228,8 @@ const bySpec = (label) => (a, b) => {
   return String(label(a)).localeCompare(String(label(b)), 'ko');
 };
 
-function LinkDialog({ open, onClose, items, calc, onLink }) {
+function LinkDialog({ open, onClose, items, calc, onLink, titleLinks = {}, onTitle }) {
+  const [showIdle, setShowIdle] = useState(false);
   const groups = useMemo(() => calcGroups(calc), [calc]);
   const titles = useMemo(() => [...new Set(calc.products.map((p) => p.name))], [calc]);
   const linkOf = (optionId) => groups.find((g) => g.blocks.some((b) => idsOf(b).includes(optionId)));
@@ -1223,21 +1243,32 @@ function LinkDialog({ open, onClose, items, calc, onLink }) {
     }
     return [...map.values()].sort((a, b) => b.qty - a.qty);
   }, [items]);
-  const titleOf = (p) => p.options.map((o) => linkOf(o.optionId)?.name).find(Boolean) ?? titleFor(p.name, calc)?.name ?? '';
-  const setTitle = (p, title) => onLink(p.options.map((o) => ({ optionId: o.optionId, key: title ? linkKeyIn(title, o.optionName, groups) : '' })));
+  // 고른 계산기 상품은 규격이 자동으로 하나도 맞지 않아도 기억해 두고, 규격은 아래에서 직접 고를 수 있게 한다
+  const titleOf = (p) => p.options.map((o) => linkOf(o.optionId)?.name).find(Boolean)
+    ?? (titles.includes(titleLinks[p.productId]) ? titleLinks[p.productId] : null) ?? titleFor(p.name, calc)?.name ?? '';
+  const setTitle = (p, title) => {
+    onTitle?.(p.productId, title);
+    onLink(p.options.map((o) => ({ optionId: o.optionId, key: title ? linkKeyIn(title, o.optionName, groups) : '' })));
+  };
+  // 이번 자료에서 팔린 옵션만 기본으로 (이미 연결된 옵션은 판매가 없어도 보여 줌)
+  const visibleOpts = (p) => p.options.filter((o) => showIdle || o.qty > 0 || linkOf(o.optionId));
+  const shownProducts = products.filter((p) => visibleOpts(p).length);
+  const idleCount = items.filter((o) => !(o.qty > 0) && !linkOf(o.optionId)).length;
   return html`
     <${Modal} open=${open} onClose=${onClose} labelledBy="link-title" wide>
       <div class="flex flex-col">
         <div class="sticky top-0 z-header flex flex-wrap items-end gap-3 border-b border-line bg-surface px-5 py-4">
           <div class="flex min-w-0 flex-1 flex-col gap-1">
             <h2 id="link-title" class="text-lg font-semibold">쿠팡 옵션과 계산기 규격 연결</h2>
-            <p class="text-xs text-muted text-pretty">쿠팡 상품명과 <b>제목이 같은 계산기 상품</b>을 고른 뒤, 그 안에서 무게가 같은 규격에 옵션을 연결합니다. 같은 제목·규격의 가격 구간은 모두 함께 연결됩니다.</p>
+            <p class="text-xs text-muted text-pretty">쿠팡 상품명과 <b>제목이 같은 계산기 상품</b>을 고른 뒤, 그 안에서 규격(무게, 없으면 '15미'·'10개입' 같은 숫자+단위)이 같은 규격에 옵션을 연결합니다. 자동으로 맞지 않으면 오른쪽에서 규격을 직접 고르세요.</p>
           </div>
           ${suggestions.length ? html`<button type="button" class="rounded-md border border-line px-3 py-2 text-sm hover:bg-soft" onClick=${() => onLink(suggestions)}>제목 같은 옵션 ${suggestions.length}개 모두 연결</button>` : null}
           <button type="button" class="rounded-md bg-accent px-3 py-2 text-sm font-medium text-accent-fg" onClick=${onClose}>완료</button>
         </div>
         <div class="flex flex-col gap-4 p-5">
-          ${products.map((p) => {
+          ${idleCount ? html`<label class="flex items-center gap-2 text-sm text-muted"><input type="checkbox" class="size-4 accent-[rgb(var(--accent))]" checked=${showIdle} onChange=${(e) => setShowIdle(e.target.checked)} />
+            판매 없는 옵션 ${idleCount}개도 보기</label>` : null}
+          ${shownProducts.map((p) => {
             const title = titleOf(p);
             const linkedTitle = p.options.some((o) => linkOf(o.optionId));
             const exact = title && sameTitle(title, p.name);
@@ -1263,7 +1294,7 @@ function LinkDialog({ open, onClose, items, calc, onLink }) {
                 <div class="relative overflow-x-auto">
                   <table class="w-full min-w-[560px] text-sm">
                     <tbody>
-                      ${p.options.slice().sort(bySpec((o) => o.optionName)).map((o) => {
+                      ${visibleOpts(p).slice().sort(bySpec((o) => o.optionName)).map((o) => {
                         const cur = linkOf(o.optionId);
                         return html`
                           <tr key=${o.optionId} class="border-t border-line first:border-t-0 [&>td]:px-4 [&>td]:py-2">
@@ -1538,9 +1569,9 @@ function AnalysisPanel({ an, setAn, calc, onLink, setConfirm, setNotice }) {
         <section class="rounded-xl border border-line bg-surface" aria-label="월별 요약">
           <h2 class="border-b border-line px-4 py-3 text-sm font-semibold">월별 요약 <span class="font-normal text-muted">· 행을 누르면 그 달 상세</span></h2>
           <div class="relative overflow-x-auto">
-            <table class="w-full min-w-[820px] text-sm tabular-nums whitespace-nowrap">
+            <table class="w-full min-w-[960px] text-sm tabular-nums whitespace-nowrap">
               <thead class="text-xs text-muted"><tr class="text-right [&>th]:px-3 [&>th]:py-2 [&>th]:font-medium">
-                <th class="text-left">월</th><th>판매량</th><th>취소율</th><th>매출(판매가)</th><th>쿠폰</th><th>수수료</th><th>매입원가</th><th>광고·체험단·CS</th><th>순수익</th><th>전환율</th></tr></thead>
+                <th class="text-left">월</th><th>판매량</th><th>취소율</th><th>매출(판매가)</th><th>쿠폰</th><th>수수료</th><th>매입원가</th><th>광고비</th><th>체험단</th><th>CS</th><th>순수익</th><th>전환율</th></tr></thead>
               <tbody>
                 ${overview.map((o) => { const x = o.totals; return html`
                   <tr key=${o.month} aria-selected=${o.month === cur} class=${'cursor-pointer border-t border-line text-right [&>td]:px-3 [&>td]:py-2.5 ' + (o.month === cur ? 'bg-soft font-medium' : 'hover:bg-soft')} onClick=${() => setMonth(o.month)}>
@@ -1551,7 +1582,9 @@ function AnalysisPanel({ an, setAn, calc, onLink, setConfirm, setNotice }) {
                     <td>${o.hasItems ? wonShort(x.coupon) : '–'}</td>
                     <td>${o.hasItems ? wonShort(x.commission) : '–'}</td>
                     <td>${o.hasItems ? wonShort(x.goods) : '–'}</td>
-                    <td>${o.hasItems ? wonShort(x.ad + x.trialCost + x.cs) : '–'}</td>
+                    <td>${o.hasItems ? wonShort(x.ad) : '–'}${x.monthAd != null ? html`<span class="ml-1 rounded bg-soft px-1 text-xs font-normal text-muted">합계 입력</span>` : null}</td>
+                    <td>${o.hasItems ? wonShort(x.trialCost) : '–'}</td>
+                    <td>${o.hasItems ? wonShort(x.cs) : '–'}</td>
                     <td class=${'font-semibold ' + (o.hasItems ? tone(x.net) : 'text-muted')}>${o.hasItems ? wonShort(x.net) + (x.netMissing ? '*' : '') : '상품별 없음'}</td>
                     <td>${x.visitors ? pct(x.orders / Math.max(1, o.days.reduce((a, d) => a + d.views, 0)), 2) : '–'}</td>
                   </tr>`; })}
@@ -1567,14 +1600,38 @@ function AnalysisPanel({ an, setAn, calc, onLink, setConfirm, setNotice }) {
               <h2 class="text-lg font-bold">${monthLabel(cur)}</h2>
               ${A.estimated ? html`<p class="text-xs text-warn text-pretty">상품별 자료가 여러 달에 걸쳐 있어, 이 달 몫을 기간별 자료의 판매 비중으로 나눴습니다. 정확히 보려면 상품별 엑셀을 월 단위로 받아 올리세요.</p>` : null}
             </div>
-            <dl class="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-line bg-line sm:grid-cols-3 lg:grid-cols-6">
+            <dl class="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-line bg-line sm:grid-cols-4 lg:grid-cols-7">
               <${Kpi} label="순수익" value=${A.hasItems ? won(t.net) : '–'} valueClass=${A.hasItems ? tone(t.net) : 'text-muted'} sub=${t.netMissing ? '연결 안 된 상품 제외' : '쿠폰·수수료·원가·비용 차감'} />
               <${Kpi} label="매출 (판매가 기준)" value=${won(t.revenue || t.dailyRevenue)} sub="쿠폰 차감 전" />
               <${Kpi} label="쿠폰" value=${A.hasItems ? won(t.coupon) : '–'} sub=${A.products.some((p) => p.couponSource === 'expected' && p.qty) ? '일부 예상치 포함' : '입력한 사용 금액'} />
               <${Kpi} label="판매량" value=${cnt(t.qty || t.dailyQty)} sub=${t.grossQty ? `취소 ${cnt(t.cancelQty)} · ${pct(t.cancelQty / t.grossQty)}` : ''} />
               <${Kpi} label="방문자" value=${t.visitors.toLocaleString('ko-KR') + '명'} sub=${`주문 ${t.orders.toLocaleString('ko-KR')}건`} />
-              <${Kpi} label="광고·체험단·CS" value=${A.hasItems ? won(t.ad + t.trialCost + t.cs) : '–'} sub=${`광고 ${wonShort(t.ad)}`} />
+              <${Kpi} label="광고비" value=${A.hasItems ? won(t.ad) : '–'} sub=${t.monthAd != null ? `월 합계 입력 · 상품별 ${wonShort(t.productAd)}` : '상품별 입력 합계'} />
+              <${Kpi} label="체험단 · CS" value=${A.hasItems ? won(t.trialCost + t.cs) : '–'} sub=${`체험단 ${cnt(t.trialCount)} ${wonShort(t.trialCost)} · CS ${wonShort(t.cs)}`} />
             </dl>
+            ${A.hasItems ? html`
+              <section class="flex flex-wrap items-end gap-4 rounded-xl border border-line bg-surface px-4 py-3" aria-label=${monthLabel(cur) + ' 광고비 합계'}>
+                <div class="w-56"><${NumField} id=${'month-ad-' + cur} label=${monthLabel(cur) + ' 광고비 합계'} kind="won" hint="쿠팡 광고센터의 이 달 광고비 (VAT 포함)"
+                  value=${an.monthAd?.[cur] ?? ''} onChange=${(v) => setAn((a) => ({ ...a, monthAd: { ...(a.monthAd || {}), [cur]: v } }))} /></div>
+                <div class="min-w-0 flex-1 basis-72 text-sm text-pretty">
+                  ${t.monthAd == null
+                    ? html`<p class="text-muted">광고비를 상품마다 나누기 어렵다면 이 달 전체 광고비를 넣으세요. 상품별 '쿠폰·비용'에 넣은 광고비(지금 ${won(t.productAd)})를 뺀 나머지가 전체 순수익에서 빠집니다.</p>`
+                    : t.adOver
+                      ? html`<p class="text-warn">상품별로 넣은 광고비(${won(t.productAd)})가 월 합계보다 많습니다. 상품별 금액을 확인하세요.</p>`
+                      : html`<p>상품별 광고비 <b>${won(t.productAd)}</b> + 상품에 나누지 않은 광고비 <b>${won(t.extraAd)}</b> = ${won(t.ad)}. 나누지 않은 몫은 전체 순수익에서만 뺍니다.</p>`}
+                </div>
+                ${t.monthAd != null && t.extraAd > 0 ? html`<button type="button" class="rounded-md border border-line px-3 py-2 text-sm hover:bg-soft"
+                  onClick=${() => setConfirm({ title: '남은 광고비를 매출 비율로 나눌까요?', tone: 'accent', action: '나누기',
+                    body: `상품에 나누지 않은 ${won(t.extraAd)}을 이 달 상품별 매출 비율대로 각 상품의 광고비에 더합니다. 상품별 순수익이 광고비를 반영해 바뀝니다.`,
+                    onConfirm: () => setAn((a) => {
+                      const sold = A.products.filter((p) => p.revenue > 0), R = sold.reduce((x, p) => x + p.revenue, 0);
+                      const inputs = { ...(a.inputs || {}) }, mi = { ...(inputs[cur] || {}) };
+                      let left = Math.round(t.extraAd);
+                      sold.forEach((p, i) => { const add = i === sold.length - 1 ? left : Math.round(t.extraAd * p.revenue / R); left -= add;
+                        mi[p.productId] = { ...(mi[p.productId] || {}), ad: num(mi[p.productId]?.ad) + add }; });
+                      inputs[cur] = mi; return { ...a, inputs };
+                    }) })}>매출 비율로 상품에 나누기</button>` : null}
+              </section>` : null}
             ${A.days.length ? html`<${DailyChart} month=${cur} days=${A.days} />` : null}
 
             ${A.hasItems ? html`
@@ -1602,7 +1659,7 @@ function AnalysisPanel({ an, setAn, calc, onLink, setConfirm, setNotice }) {
                               <div class=${'text-xs ' + (p.couponSource === 'entered' ? 'text-muted' : 'text-warn')}>${p.couponSource === 'entered' ? (p.expectedCoupon ? `예상 ${wonShort(p.expectedCoupon)}` : '입력') : p.couponSource === 'expected' ? '예상치' : '연결 필요'}</div></td>
                             <td>${wonShort(p.commission)}</td>
                             <td>${p.goods == null ? html`<span class="text-warn">연결 필요</span>` : wonShort(p.goods)}</td>
-                            <td>${wonShort(p.ad + p.trialCost + p.cs)}</td>
+                            <td>${wonShort(p.ad + p.trialCost + p.cs)}${p.ad || p.trialCost || p.cs ? html`<div class="text-xs text-muted">${[p.ad ? '광고 ' + wonShort(p.ad) : '', p.trialCost ? `체험단 ${p.trialCount}건 ${wonShort(p.trialCost)}` : '', p.cs ? 'CS ' + wonShort(p.cs) : ''].filter(Boolean).join(' · ')}</div>` : null}</td>
                             <td class=${'font-semibold ' + tone(p.net)}>${p.net == null ? '–' : wonShort(p.net)}</td>
                             <td><button type="button" class="whitespace-nowrap rounded-md border border-line px-2 py-1 text-xs hover:bg-soft" onClick=${() => setCostFor(p.productId)}>쿠폰·비용</button></td>
                           </tr>
@@ -1631,7 +1688,8 @@ function AnalysisPanel({ an, setAn, calc, onLink, setConfirm, setNotice }) {
       <${ProductCostDialog} open=${!!costProduct} onClose=${() => setCostFor(null)} month=${cur} product=${costProduct} an=${an} setAn=${setAn}
         onDeleteCoupon=${(c) => setConfirm({ title: `"${c.name}" 쿠폰을 삭제할까요?`, body: '모든 달에 입력한 이 쿠폰의 누적 사용 금액이 함께 지워집니다.', action: '삭제',
           onConfirm: () => setAn((a) => ({ ...a, coupons: a.coupons.filter((x) => x.id !== c.id) })) })} />
-      <${LinkDialog} open=${linkOpen} onClose=${() => setLinkOpen(false)} items=${allItems} calc=${calc} onLink=${onLink} />
+      <${LinkDialog} open=${linkOpen} onClose=${() => setLinkOpen(false)} items=${allItems} calc=${calc} onLink=${onLink}
+        titleLinks=${an.titleLinks || {}} onTitle=${(pid, title) => setAn((a) => ({ ...a, titleLinks: { ...(a.titleLinks || {}), [pid]: title } }))} />
     </div>`;
 }
 
