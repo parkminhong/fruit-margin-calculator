@@ -667,7 +667,7 @@ function Line({ label, value, strong, sub, className = '' }) {
 }
 
 // ───────────── 규격 편집 폼 (편집 패널 · 빠른 계산 공용) ─────────────
-function OptionForm({ opt, set, settings, idp, pickedPrice, insights, idShared }) {
+function OptionForm({ opt, set, settings, idp, pickedPrice, insights, idShared, openHistory }) {
   // 오른쪽 수익은 현재 가격 구간 기준 (총판매개수 − 이전 구간 판매량), 가격 변동 기록이 있으면 전체 구간 순수익도 함께
   const rows = rowsOf(opt), c = calcRow(rows[0], settings);
   const hasHist = (opt.priceHistory || []).length > 0;
@@ -758,7 +758,7 @@ function OptionForm({ opt, set, settings, idp, pickedPrice, insights, idShared }
           </dl>
         </section>
       </div>
-      ${idp !== 'q-' ? html`<div class="min-w-0 md:col-span-2"><${PriceHistory} opt=${opt} set=${set} settings=${settings} idp=${idp} insights=${insights} idShared=${idShared} /></div>` : null}
+      ${idp !== 'q-' ? html`<div class="min-w-0 md:col-span-2"><${PriceHistory} opt=${opt} set=${set} settings=${settings} idp=${idp} insights=${insights} idShared=${idShared} openDraft=${openHistory} /></div>` : null}
     </div>`;
 }
 
@@ -823,7 +823,7 @@ function Summary({ t }) {
     </section>`;
 }
 
-function ProductCard({ p, settings, fee, onRename, onEdit, onCopy, onAdd, onDelete, onSend, sendLabel, onCategory, onToggle, move }) {
+function ProductCard({ p, settings, fee, onRename, onEdit, onHistory, onCopy, onAdd, onDelete, onSend, sendLabel, onCategory, onToggle, move }) {
   const t = calcTotals(rowsOfAll(p.options), settings);
   const open = !p.collapsed;
   return html`
@@ -903,7 +903,8 @@ function ProductCard({ p, settings, fee, onRename, onEdit, onCopy, onAdd, onDele
                   <td>${wonShort(cs.reduce((a, x) => a + x.adCost, 0))}</td>
                   <td class=${'font-semibold ' + tone(net)}>${net == null ? '–' : wonShort(net)}</td>
                   <td class="whitespace-nowrap"><button type="button" class="whitespace-nowrap rounded px-2 py-1 text-xs text-muted hover:bg-line hover:text-fg"
-                    onClick=${(e) => { e.stopPropagation(); onEdit(o.id); }}>편집</button><button type="button" aria-label=${(o.option || '규격') + ' 복사해서 추가'}
+                    onClick=${(e) => { e.stopPropagation(); onEdit(o.id); }}>편집</button><button type="button" aria-label=${(o.option || '규격') + ' 가격 변동 기록 추가'} title="원가·판매가·쿠폰이 바뀐 날을 기록"
+                    class="whitespace-nowrap rounded px-2 py-1 text-xs text-muted hover:bg-line hover:text-fg" onClick=${(e) => { e.stopPropagation(); onHistory(o.id); }}>가격 변동</button><button type="button" aria-label=${(o.option || '규격') + ' 복사해서 추가'}
                     class="whitespace-nowrap rounded px-2 py-1 text-xs text-muted hover:bg-line hover:text-fg" onClick=${(e) => { e.stopPropagation(); onCopy(o.id); }}>복사</button></td>
                 </tr>`;
             })}
@@ -928,13 +929,20 @@ function CellNum({ id, label, value, onChange, unit }) {
     </span>`;
 }
 
-function PriceHistory({ opt, set, settings, idp, insights, idShared = 0 }) {
+function PriceHistory({ opt, set, settings, idp, insights, idShared = 0, openDraft = 0 }) {
   const [draft, setDraft] = useState(null);
   const [fill, setFill] = useState(null); // 판매분석 자료로 채우기 미리보기
   const [askDel, setAskDel] = useState(null);
   const hist = opt.priceHistory || [];
   const marginOf = (v) => calcRow({ ...opt, ...v }, settings);
   const startDraft = () => setDraft({ from: ymd(new Date()), ...pickKeys(opt, PRICE_FIELDS), memo: '', moveSales: hasSales(opt) });
+  // 상품 표·편집 창 위쪽의 '가격 변동' 버튼: 입력란을 열고 그 위치로 스크롤
+  useEffect(() => {
+    if (!openDraft) return;
+    setDraft((d) => d || { from: ymd(new Date()), ...pickKeys(opt, PRICE_FIELDS), memo: '', moveSales: hasSales(opt) });
+    const t = setTimeout(() => { const el = document.getElementById(idp + 'd-from'); if (el) { el.closest('[data-draft]')?.scrollIntoView({ block: 'center', behavior: 'smooth' }); el.focus({ preventScroll: true }); } }, 80);
+    return () => clearTimeout(t);
+  }, [openDraft]);
   const fromError = draft && (!draft.from ? '적용일을 넣으세요' : opt.priceFrom && draft.from <= opt.priceFrom ? `현재 가격 시작일(${opt.priceFrom})보다 뒤여야 합니다` : null);
   const record = () => {
     if (fromError) return;
@@ -1050,7 +1058,7 @@ function PriceHistory({ opt, set, settings, idp, insights, idShared = 0 }) {
       <p class="text-xs text-muted text-pretty">구간마다 그 가격으로 팔린 판매량·체험단·광고비·CS를 넣으면 구간별 순수익이 계산되고, 모두 더한 값이 상품 표와 전체 합계에 들어갑니다. 편집 창 위쪽의 총판매개수는 모든 구간을 합한 개수이고, 현재 가격 줄의 판매량은 총판매개수에서 이전 구간 판매량을 뺀 값으로 자동 계산됩니다. 현재 가격 줄의 체험단·광고비·CS는 위 칸과 같은 값입니다.</p>
       ${askDel && hasSales(hist.find((x) => x.id === askDel)?.sales) ? html`<p class="text-xs text-warn">이 구간의 판매 실적도 함께 지워져 순수익 합계가 바뀝니다.</p>` : null}
       ${draft ? html`
-        <div class="flex flex-col gap-3 rounded-lg border border-accent/40 bg-accent/5 p-3">
+        <div data-draft class="flex flex-col gap-3 rounded-lg border border-accent/40 bg-accent/5 p-3">
           <div class="grid grid-cols-2 gap-3 sm:grid-cols-3">
             <div>
               <${TextField} id=${idp + 'd-from'} type="date" label="새 가격 적용일" value=${draft.from} onChange=${(v) => setDraft((d) => ({ ...d, from: v }))} />
@@ -2076,7 +2084,7 @@ function App() {
                   }}
                   onCategory=${(patch) => setProduct(p.id, (x) => ({ ...x, ...patch }))} sendLabel=${otherTo + ' 보내기'} onSend=${() => sendProduct(p)}
                   onRename=${(name) => setProduct(p.id, (x) => ({ ...x, name }))}
-                  onEdit=${(oid) => setEditing({ pid: p.id, oid })} onCopy=${(oid) => copyOption(p.id, oid)}
+                  onEdit=${(oid) => setEditing({ pid: p.id, oid })} onHistory=${(oid) => setEditing({ pid: p.id, oid, hist: Date.now() })} onCopy=${(oid) => copyOption(p.id, oid)}
                   onAdd=${() => addOption(p.id)}
                   onDelete=${() => setConfirm({ title: `"${p.name}" 상품을 삭제할까요?`, body: `규격 ${p.options.length}개와 입력한 판매·비용 값이 함께 지워집니다.`, action: '삭제',
                     onConfirm: () => update((d) => ({ ...d, products: d.products.filter((x) => x.id !== p.id) })) })} />`)
@@ -2153,6 +2161,7 @@ function App() {
                   class="w-full min-w-0 rounded bg-transparent px-1 -mx-1 text-lg font-semibold outline-none hover:bg-soft focus:bg-soft"
                   onChange=${(e) => setOption(ed.id, edOpt.id, { option: e.target.value })} />
               </div>
+              <button type="button" class="rounded-md border border-accent/50 bg-accent/5 px-3 py-2 text-sm font-medium text-accent hover:bg-accent/10" onClick=${() => setEditing((x) => ({ ...x, hist: Date.now() }))}>가격 변동 기록 추가</button>
               <button type="button" class="rounded-md border border-line px-3 py-2 text-sm hover:bg-soft" onClick=${() => copyOption(ed.id, edOpt.id)}>이 규격 복사</button>
               <button type="button" class="rounded-md px-3 py-2 text-sm text-muted hover:bg-soft hover:text-neg"
                 onClick=${() => setConfirm({ title: `"${edOpt.option || '규격'}" 규격을 삭제할까요?`, body: '이 규격의 가격·판매·비용 입력값이 지워집니다.', action: '삭제',
@@ -2160,7 +2169,7 @@ function App() {
               <button type="button" class="rounded-md bg-accent px-3 py-2 text-sm font-medium text-accent-fg" onClick=${() => setEditing(null)}>완료</button>
             </div>
             <div class="p-5">
-              <${OptionForm} opt=${edOpt} insights=${channelOf(ed) === 'coupang' ? an : null}
+              <${OptionForm} key=${edOpt.id} openHistory=${editing.hist || 0} opt=${edOpt} insights=${channelOf(ed) === 'coupang' ? an : null}
                 idShared=${(() => { const mine = idsOf(edOpt); return mine.length ? data.products.filter((x) => channelOf(x) === 'coupang').flatMap((x) => x.options).filter((o) => o.id !== edOpt.id && idsOf(o).some((i) => mine.includes(i))).length : 0; })()} set=${(patch) => setOption(ed.id, edOpt.id, patch)} settings=${settingsFor(ed, data[settingsKey(channelOf(ed))] || DEFAULT_TOSS_SETTINGS)} idp=${'e-' + edOpt.id + '-'} pickedPrice=${pickPrice(data.priceSet || data.pricing?.coupang).price} />
             </div>
           </div>`}
